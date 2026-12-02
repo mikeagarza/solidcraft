@@ -107,6 +107,38 @@ colours remain the fallback under explicit design appearances and materials; fac
 colours follow persistent face names. A removed face has no colour assignment to
 display on the resulting body.
 
+## Physical material and density (native reader)
+
+Normal Open and Insert recover one narrow explicit product-property encoding:
+
+- One `MATERIAL_DESIGNATION` names a `PRODUCT_DEFINITION`.
+- A generic `PROPERTY_DEFINITION` named `density` names that same definition.
+  Its `PROPERTY_DEFINITION_REPRESENTATION` points to a `REPRESENTATION` containing
+  exactly one `MEASURE_REPRESENTATION_ITEM` named `density`, whose value is a
+  positive finite `CONTEXT_DEPENDENT_MEASURE`.
+- The measure has explicit `DERIVED_UNIT` elements: kilogram to power 1 and metre
+  to power -3, using `MASS_UNIT` / `LENGTH_UNIT` and `SI_UNIT`. Geometry's length
+  units do not determine the density units. Other unit encodings are unsupported.
+- The product is a leaf with exactly one own body. Assembly properties are not
+  inherited by children; multiple bodies or competing designations/properties
+  are left unassigned with a warning. Unsupported units also produce a warning.
+
+These entities follow the public [STEP Tools EXPRESS reference](https://www.steptools.com/stds/stp_aim/html/t_material_designation.html).
+This is a generic named property convention, not a claim about all AP214/AP242
+material encodings or any particular CAD vendor's output. A colour called Steel
+is an appearance, not a physical material assignment.
+
+The imported density feeds the design's physical material and mass calculation.
+A matching material name and density reuse the existing definition; a different
+density creates a distinct design material without changing an existing one.
+Normal material limits still apply. Assignments persist when the design is saved
+and reopened, and later user assignments survive rebuilds. Files without these
+properties keep their existing defaults. Previously saved designs keep their stored
+assignments; reimport the STEP source to recover these properties.
+
+This does not change the STEP writer, the `cadmpeg` reader or the import UI.
+`bench-open` and material changes during Update Links are outside this support.
+
 ## IGES
 
 IGES 5.3 files (`.igs`/`.iges`) open, insert and drop the same way: `crates/kernel/src/iges_in.rs` (written from the published specification) restates the file as STEP and the STEP reader reads it, so the feature holds STEP text (unless cadmpeg's IGES decoder is chosen, below). Read: manifold solid B-reps (186) with their shells, faces, loops, edge and vertex lists; trimmed (144) and bounded (143) surfaces, and bare B-spline patches, sewn within their owning group into a solid by their shared edges (an open body when they do not close); groups (402 forms 1, 7, 14 and 15), subfigure definitions (308) and instances (408), retaining names, nesting and placements; lines, circular arcs, ellipses, composite curves, rational B-spline curves; planes (108, 190), cylinders, cones, spheres, tori, rational B-spline surfaces, surfaces of revolution and tabulated cylinders; transformation matrices; units; colours (314 and the predefined numbers); body names (name properties, else labels). Not read yet: ruled and offset surfaces, curves on surfaces given only in parameter space. Export (`file.export` to `.igs`) writes each body as a manifold solid B-rep on the same surfaces a STEP export uses, with its name and colour.

@@ -7000,6 +7000,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
     let heals = checks.heals().expect("the heal is in the checks once they end");
     let mut bodies: Vec<ImportedBody> = (0..2)
         .map(|k| ImportedBody {
+            physical_material: None,
             source_item: 7,
             face_origin: (0..8).collect(),
             name: "Hair".into(),

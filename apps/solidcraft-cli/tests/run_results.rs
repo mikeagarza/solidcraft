@@ -1418,3 +1418,105 @@ fn run_param_refuses_malformed_arguments_before_anything_is_written() {
         assert!(!out.exists(), "{extra:?} wrote a file");
     }
 }
+
+/// #25169: physical product properties reach mass; a colour called Steel is not an assignment.
+#[test]
+fn native_step_material_density_reaches_mass() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command":"solid.box","params":{"length":"200 mm","width":"150 mm","height":"20 mm","body_name":"Plate"}},
+            {"command":"material.assign","params":{"bodies":["Plate"],"material":"Steel"}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let plain = dir.0.join("plain.step");
+    json_output(cli().arg("run").arg(&script).arg("--out").arg(&plain).output().unwrap());
+    let original = json_output(cli().arg("eval").arg(&plain).output().unwrap());
+    assert_eq!(original["bodies"][0]["material"], "Default");
+    assert_eq!(original["total"]["mass_g"], 774.0);
+    let text = std::fs::read_to_string(&plain).unwrap();
+    let product = text
+        .lines()
+        .find_map(|line| {
+            let (id, entity) = line.strip_prefix('#')?.split_once('=')?;
+            entity.starts_with("PRODUCT_DEFINITION(").then(|| id.parse::<u64>().unwrap())
+        })
+        .unwrap();
+    let next = text.lines().filter_map(|line| line.strip_prefix('#')?.split_once('=')?.0.parse::<u64>().ok()).max().unwrap() + 1;
+    let id: Vec<_> = (next..next + 11).collect();
+    // Public EXPRESS: material_designation, property_definition[_representation],
+    // measure_representation_item, derived_unit; kg * metre^-3, not geometry's mm.
+    let metadata = format!(
+        "#{}=MATERIAL_DESIGNATION('Steel',(#{product}));\n\
+         #{}=PROPERTY_DEFINITION('density','mass density',#{product});\n\
+         #{}=(MASS_UNIT()NAMED_UNIT(*)SI_UNIT(.KILO.,.GRAM.));\n\
+         #{}=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n\
+         #{}=DERIVED_UNIT_ELEMENT(#{},1.0);\n\
+         #{}=DERIVED_UNIT_ELEMENT(#{},-3.0);\n\
+         #{}=DERIVED_UNIT((#{},#{}));\n\
+         #{}=MEASURE_REPRESENTATION_ITEM('density',CONTEXT_DEPENDENT_MEASURE(7850.0),#{});\n\
+         #{}=REPRESENTATION_CONTEXT('material properties','');\n\
+         #{}=REPRESENTATION('material properties',(#{}),#{});\n\
+         #{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n",
+        id[0], id[1], id[2], id[3], id[4], id[2], id[5], id[3], id[6], id[4], id[5], id[7], id[6], id[8], id[9], id[7], id[8], id[10], id[1], id[9],
+    );
+    let source = dir.0.join("material.step");
+    std::fs::write(&source, text.replace("ENDSEC;\nEND-ISO-10303-21;", &(metadata + "ENDSEC;\nEND-ISO-10303-21;"))).unwrap();
+    let saved = dir.0.join("imported.sc");
+    let imported = json_output(cli().arg("run").arg(&source).arg("--save").arg(&saved).output().unwrap());
+    assert_eq!(imported["bodies"][0]["material"], "Steel");
+    assert_eq!(imported["bodies"][0]["density_g_cm3"], 7.85);
+    assert_eq!(imported["total"]["mass_g"], 4710.0);
+    for field in ["bbox", "volume_mm3", "area_mm2", "center_of_mass", "faces", "edges", "vertices"] {
+        assert_eq!(imported["bodies"][0][field], original["bodies"][0][field], "{field}");
+    }
+    let reopened = json_output(cli().arg("eval").arg(&saved).output().unwrap());
+    assert_eq!(reopened["bodies"][0]["material"], "Steel");
+    assert_eq!(reopened["total"]["mass_g"], 4710.0);
+
+    // Explicit unsupported metadata must be reported, while geometry still imports.
+    let valid = std::fs::read_to_string(&source).unwrap();
+    let extra = next + 11;
+    let solid_line = text.lines().find(|line| line.contains("=MANIFOLD_SOLID_BREP(")).unwrap();
+    let (solid, definition) = solid_line.split_once('=').unwrap();
+    let two_bodies = valid
+        .replace(&format!("({solid},"), &format!("({solid},#{extra},"))
+        .replace("ENDSEC;\nEND-ISO-10303-21;", &format!("#{extra}={definition}\nENDSEC;\nEND-ISO-10303-21;"));
+    for (tag, invalid, count) in [
+        ("units", valid.replace(&format!("#{},-3.0", id[3]), &format!("#{},-2.0", id[3])), 1),
+        (
+            "designation",
+            valid.replace(
+                "ENDSEC;\nEND-ISO-10303-21;",
+                &format!("#{extra}=MATERIAL_DESIGNATION('Another',(#{product}));\nENDSEC;\nEND-ISO-10303-21;"),
+            ),
+            1,
+        ),
+        ("ownership", two_bodies, 2),
+    ] {
+        let path = dir.0.join(format!("{tag}.step"));
+        std::fs::write(&path, invalid).unwrap();
+        std::fs::write(
+            &script,
+            json!({"commands":[
+                {"command":"file.insert_step","params":{"path":path,"reader":"solidcraft","link":false}},
+                {"command":"inspect.measure","params":{}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let results = json_output(cli().arg("run").arg(&script).arg("--results").output().unwrap());
+        assert_eq!(results[1]["body_count"], count, "{tag}: {results}");
+        for body in results[1]["bodies"].as_array().unwrap() {
+            assert_eq!(body["material"], "Default", "{tag}");
+        }
+        assert!(
+            results[0]["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("physical material not assigned")),
+            "{tag}: {results}"
+        );
+    }
+}

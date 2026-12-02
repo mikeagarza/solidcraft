@@ -246,12 +246,16 @@ fn collect_bodies(node: &StepNode, out: &mut Vec<u64>, depth: usize) {
 }
 
 /// What makes two placements the same part: the product's name, the file items its bodies come
-/// from and, below it, the same parts placed the same way.
+/// from, their explicit physical properties and, below it, the same parts placed the same way.
 fn node_key(imp: &StepImport, node: &StepNode, depth: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     node.name.hash(&mut h);
     for b in &node.bodies {
         imp.bodies.get(*b).map(|b| b.source_item).hash(&mut h);
+        if let Some(material) = imp.bodies.get(*b).and_then(|b| b.physical_material.as_ref()) {
+            material.name.hash(&mut h);
+            material.density_kg_m3.to_bits().hash(&mut h);
+        }
     }
     if depth < 64 {
         for c in &node.children {
@@ -760,10 +764,48 @@ pub(crate) fn add_into_component(
         }
         s.refresh_display();
     }
+    if let Some(imp) = imp {
+        // Use the final definition names, including skipped instances and collision renames.
+        // This runs on insertion only: a later user material assignment survives rebuilds.
+        for (name, body) in built_names.iter().zip(&imp.bodies) {
+            let (Some(name), Some(material)) = (name, &body.physical_material) else { continue };
+            if !s.model.state().bodies.iter().any(|b| b.feature == id && b.name == *name) {
+                continue;
+            }
+            let assigned = physical_material(s.doc_mut(), &material.name, material.density_kg_m3 / 1000.0)?;
+            s.doc_mut().materials.insert(name.clone(), assigned);
+        }
+        s.refresh_display();
+    }
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
     put_in_folders(s, id, &layered)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+}
+
+/// Reuse a definition only when its designation and density agree. A same-named material
+/// with another density stays untouched; the imported definition gets a distinct name.
+fn physical_material(doc: &mut solidcraft_doc::Document, name: &str, density: f64) -> Result<String> {
+    use solidcraft_doc::{MAX_USER_MATERIALS, UserMaterial, valid_density};
+    if !valid_density(density) {
+        return Err(EngineError::Other("STEP physical material density is outside the design's supported range".into()));
+    }
+    let stem: String = name.chars().take(110).collect();
+    for index in 0..=MAX_USER_MATERIALS {
+        let candidate = if index == 0 { name.to_string() } else { format!("{stem} (STEP {index})") };
+        if let Some(existing) = doc.material_name(&candidate) {
+            if doc.material_density(&existing) == Some(density) {
+                return Ok(existing);
+            }
+            continue;
+        }
+        if doc.user_materials.len() >= MAX_USER_MATERIALS {
+            return Err(EngineError::Other(format!("STEP physical material: a design defines at most {MAX_USER_MATERIALS} materials")));
+        }
+        doc.user_materials.push(UserMaterial { name: candidate.clone(), density, appearance: None, physical_card: None });
+        return Ok(candidate);
+    }
+    Err(EngineError::Other("STEP physical material: no unused material name".into()))
 }
 
 /// Put each of the feature's bodies named in `layered` into the group its layer names in its

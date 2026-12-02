@@ -572,3 +572,135 @@ fn an_indexed_step_body_keeps_its_named_root_component() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Explicit physical metadata uses definition names after collision resolution; two copies
+/// of the same imported material reuse its definition without changing an existing material.
+#[test]
+fn step_physical_materials_preserve_existing_definitions_and_user_overrides() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-physical-material-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = box_solid(Vec3::ZERO, Vec3::new(200.0, 150.0, 20.0)).unwrap();
+    let text = step_export_bodies(&[ExportBody { name: "Plate".into(), body: &body, color: None }], &StepHeader::default()).unwrap();
+    let pd = text
+        .lines()
+        .find_map(|line| {
+            let (id, entity) = line.strip_prefix('#')?.split_once('=')?;
+            entity.starts_with("PRODUCT_DEFINITION(").then(|| id.parse::<u64>().unwrap())
+        })
+        .unwrap();
+    let path = dir.join("alloy.step");
+    std::fs::write(&path, step_physical_properties(&text, pd, "Synthetic alloy", 2468.0)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Plate"}));
+    run(&mut s, "material.create", json!({"name":"Synthetic alloy","density_g_cm3":1.0}));
+    run(&mut s, "material.assign", json!({"bodies":["Plate"],"material":"Synthetic alloy"}));
+    let mut imported = Vec::new();
+    for _ in 0..2 {
+        let reply = run(&mut s, "file.insert_step", json!({"path":path,"reader":"solidcraft","link":false}));
+        assert_eq!(reply["warnings"], json!([]));
+        imported.extend(reply["created_bodies"].as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_string()));
+    }
+    assert_eq!(s.doc.density("Plate"), 1.0);
+    assert_eq!(s.doc.user_material("Synthetic alloy").unwrap().density, 1.0);
+    assert_eq!(s.doc.user_materials.len(), 2, "both imports reuse one distinct definition");
+    assert_eq!(imported.len(), 2);
+    for name in &imported {
+        assert_ne!(name, "Plate");
+        assert_eq!(s.doc.density(name), 2.468);
+        let measure = run(&mut s, "inspect.measure", json!({"bodies":[name]}));
+        assert!((measure["total"]["mass_g"].as_f64().unwrap() - 1480.8).abs() < 1e-8);
+    }
+    run(&mut s, "material.assign", json!({"bodies":imported,"material":"Aluminum"}));
+    s.refresh();
+    for name in &imported {
+        assert_eq!(s.doc.body_material(name), "Aluminum");
+    }
+    let saved = dir.join("saved.sc");
+    run(&mut s, "file.save_as", json!({"path":saved,"cache":false}));
+    std::fs::remove_file(&path).unwrap();
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":saved}));
+    for name in &imported {
+        assert_eq!(reopened.doc.body_material(name), "Aluminum");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn step_physical_properties(text: &str, pd: u64, name: &str, density: f64) -> String {
+    let first = text.lines().filter_map(|line| line.trim_start().strip_prefix('#')?.split_once('=')?.0.parse::<u64>().ok()).max().unwrap() + 1;
+    let n: Vec<_> = (first..first + 11).collect();
+    let properties = format!(
+        "#{}=MATERIAL_DESIGNATION('{name}',(#{pd}));
+         #{}=PROPERTY_DEFINITION('density','',#{pd});
+         #{}=(MASS_UNIT()NAMED_UNIT(*)SI_UNIT(.KILO.,.GRAM.));
+         #{}=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));
+         #{}=DERIVED_UNIT_ELEMENT(#{},1.0);
+         #{}=DERIVED_UNIT_ELEMENT(#{},-3.0);
+         #{}=DERIVED_UNIT((#{},#{}));
+         #{}=MEASURE_REPRESENTATION_ITEM('density',CONTEXT_DEPENDENT_MEASURE({density:?}),#{});
+         #{}=REPRESENTATION_CONTEXT('','');
+         #{}=REPRESENTATION('',(#{}),#{});
+         #{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n",
+        n[0], n[1], n[2], n[3], n[4], n[2], n[5], n[3], n[6], n[4], n[5], n[7], n[6], n[8], n[9], n[7], n[8], n[10], n[1], n[9],
+    );
+    text.replace("ENDSEC;\nEND-ISO-10303-21;", &(properties + "ENDSEC;\nEND-ISO-10303-21;"))
+}
+
+/// Distinct products may share a solid and a display name without sharing their material.
+/// Selecting a later body must keep that product's ownership after plan renumbering.
+#[test]
+fn step_physical_materials_follow_product_ownership_and_selected_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-physical-owners-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let part = || ExportProduct {
+        name: "Shared name".into(),
+        bodies: vec![ExportBody { name: "Shared body".into(), body: &body, color: None }],
+        children: vec![],
+    };
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 20.0;
+    let products = vec![
+        ExportProduct {
+            name: "Assembly".into(),
+            bodies: vec![],
+            children: vec![(1, solidcraft_doc::IDENTITY, "First".into()), (2, moved, "Second".into())],
+        },
+        part(),
+        part(),
+    ];
+    let mut text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let definitions: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let (id, entity) = line.strip_prefix('#')?.split_once('=')?;
+            entity.starts_with("PRODUCT_DEFINITION(").then(|| id.parse::<u64>().unwrap())
+        })
+        .collect();
+    let solids: Vec<_> = text.lines().filter(|line| line.contains("=MANIFOLD_SOLID_BREP(")).map(str::to_string).collect();
+    assert_eq!(definitions.len(), 3);
+    assert_eq!(solids.len(), 2);
+    let first = solids[0].split_once('=').unwrap().0;
+    let second = solids[1].split_once('=').unwrap().0;
+    text = text.replace(&(solids[1].clone() + "\n"), "").replace(&format!("{second},"), &format!("{first},"));
+    text = step_physical_properties(&text, definitions[1], "First material", 1000.0);
+    text = step_physical_properties(&text, definitions[2], "Second material", 2000.0);
+    let path = dir.join("shared.step");
+    std::fs::write(&path, text).unwrap();
+    let mut all = Session::default();
+    let reply = run(&mut all, "file.insert_step", json!({"path":path,"link":false}));
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+    let measured = run(&mut all, "inspect.measure", json!({}));
+    let mut densities: Vec<_> = measured["bodies"].as_array().unwrap().iter().map(|b| b["density_g_cm3"].as_f64().unwrap()).collect();
+    densities.sort_by(f64::total_cmp);
+    assert_eq!(densities, vec![1.0, 2.0], "{measured}");
+    assert_eq!(measured["total"]["mass_g"], 3.0);
+    let mut selected = Session::default();
+    let reply = run(&mut selected, "file.insert_step", json!({"path":path,"link":false,"body_index":1}));
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+    let measured = run(&mut selected, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["material"], "Second material");
+    assert_eq!(measured["total"]["mass_g"], 2.0);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -2,6 +2,8 @@
 //! ISO 10303-21 (the exchange structure). Input is hostile: every count, number and reference is
 //! checked, nesting is capped, and shared entities are read once.
 
+pub use crate::material::{PhysicalMaterial, physical_materials};
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

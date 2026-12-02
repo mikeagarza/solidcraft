@@ -441,6 +441,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         }
         kept[k] = Some(bodies.len());
         bodies.push(ImportedBody {
+            physical_material: None,
             source_item: source as u64,
             face_origin: part.face_origin.clone(),
             name: r.name.clone(),
@@ -576,6 +577,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             sheet,
         });
         imported_bodies.push(ImportedBody {
+            physical_material: None,
             source_item: k as u64,
             face_origin,
             name: entry.name.clone(),

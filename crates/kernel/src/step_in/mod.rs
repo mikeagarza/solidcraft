@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use solidcore_step::read::R;
+use solidcore_step::read::{self, PhysicalMaterial, R};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -54,6 +54,8 @@ const MAX_CLOSURE_WORK: usize = 1 << 16;
 /// A body read from a STEP file.
 #[derive(Clone, Debug)]
 pub struct ImportedBody {
+    /// Explicit product physical properties, independent of presentation colour.
+    pub physical_material: Option<PhysicalMaterial>,
     /// Immutable STEP source item, scoped to its embedded payload.
     pub source_item: u64,
     /// Original STEP face entity of each kernel face, including seam pieces.
@@ -527,6 +529,7 @@ struct Reader {
     /// The figures the file states for its parts (its geometric validation properties), checked
     /// against the bodies read ([`Reader::check_stated`]).
     stated: Vec<solidcore_step::validation::Stated>,
+    physical: BTreeMap<u64, R<PhysicalMaterial>>,
     /// Where the file states figures: each product the walk read, at each place it read it, with
     /// its definition, whether it places products of its own, its world placement and its solids
     /// (planned-solid indices).
@@ -581,6 +584,7 @@ impl Reader {
             solid_items: 0,
             cancelled: false,
             stated: Vec::new(),
+            physical: BTreeMap::new(),
             read_parts: Vec::new(),
             bodies_cut: false,
         }
@@ -1386,6 +1390,7 @@ impl Reader {
                     }
                     self.instances.push((item, m));
                     self.bodies.push(ImportedBody {
+                        physical_material: None,
                         name,
                         common_face_name,
                         body,
@@ -1449,6 +1454,36 @@ impl Reader {
             })
             .collect();
         ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, checks: ImportChecks::default() }
+    }
+
+    /// Only a leaf product with exactly one own body has an unambiguous supported scope.
+    /// Do not spread assembly properties into children or guess among several solids.
+    fn attach_physical_materials(&mut self) {
+        let parts: Vec<_> = self
+            .read_parts
+            .iter()
+            .filter_map(|(pd, assembly, _, planned)| {
+                let material = self.physical.get(pd)?.clone();
+                let (bodies, _, left_out) = self.remap(planned);
+                let supported = !*assembly && planned.len() == 1 && bodies.len() == 1 && left_out.is_empty() && !self.bodies_cut;
+                Some((*pd, supported, bodies, material))
+            })
+            .collect();
+        for (pd, supported, bodies, material) in parts {
+            let material = match material {
+                Ok(material) if supported => material,
+                result => {
+                    let reason = result.err().unwrap_or_else(|| "requires a leaf product with exactly one own body".into());
+                    self.warn(format!("product #{pd}: physical material not assigned: {reason}"));
+                    continue;
+                }
+            };
+            for index in bodies {
+                if let Some(body) = self.bodies.get_mut(index) {
+                    body.physical_material = Some(material.clone());
+                }
+            }
+        }
     }
 
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
@@ -1650,7 +1685,7 @@ impl Reader {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
         let children = self.children.get(&pd).cloned().unwrap_or_default();
-        if !self.stated.is_empty() {
+        if !self.stated.is_empty() || self.physical.contains_key(&pd) {
             self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
         }
         node.bodies = bodies;
@@ -1974,6 +2009,7 @@ impl StepReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
+        rd.physical = read::physical_materials(&ex);
         rd.solid_items = ex.entities.values().filter(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)).count();
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
@@ -2049,6 +2085,22 @@ impl StepReading {
             let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
                 return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
             };
+            // The selected plan is renumbered to zero. Keep only its actual product owners,
+            // and retain the original multi-body refusal rather than making selection look
+            // like an unambiguous single-body product.
+            rd.read_parts.retain_mut(|(pd, _, _, planned)| {
+                if !planned.contains(&index) {
+                    return false;
+                }
+                if planned.len() != 1
+                    && let Some(material) = rd.physical.get_mut(pd)
+                {
+                    *material = Err("requires a leaf product with exactly one own body".into());
+                }
+                planned.clear();
+                planned.push(0);
+                true
+            });
             rd.uses.clear();
             rd.uses.insert(selected.item, 1);
             rd.plan.push(selected);
@@ -2130,6 +2182,7 @@ impl StepReading {
             rd.remap_node(n);
         }
         rd.check_stated();
+        rd.attach_physical_materials();
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
         let ex = rd.ex.clone();

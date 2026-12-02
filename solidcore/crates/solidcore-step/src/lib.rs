@@ -18,6 +18,7 @@ pub mod assembly;
 mod eval;
 pub mod geom;
 mod kernel;
+mod material;
 pub use solidcore_record::step::p21;
 pub mod read;
 pub mod topology;
