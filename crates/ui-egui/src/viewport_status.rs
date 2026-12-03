@@ -308,9 +308,28 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     let mut edits = Vec::new();
     let key_contents = |ui: &mut egui::Ui, id: &str| {
         if let Some((_, description)) = descriptions.iter().find(|(owner, _)| owner == id) {
+            let section = effects.iter().any(|effect| identity(effect) == id && matches!(effect.setting, StatusSetting::Section { .. }));
             ui.push_id(session_uid, |ui| {
                 edits.extend(
-                    ui_kit::details(ui, id, description, free.height() * 0.6, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)),
+                    ui_kit::details_with_field_input(
+                        ui,
+                        id,
+                        description,
+                        free.height() * 0.6,
+                        focus.as_deref(),
+                        &mut |ui, field, response, value| {
+                            if section
+                                && field == "offset"
+                                && let ui_kit::DetailValue::Length { value, units, .. } = value
+                            {
+                                crate::value_step::length_wheel(ui, response, value, units)
+                            } else {
+                                false
+                            }
+                        },
+                    )
+                    .into_iter()
+                    .map(|event| (id.to_owned(), event)),
                 );
             });
         }

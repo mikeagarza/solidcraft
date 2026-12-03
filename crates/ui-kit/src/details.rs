@@ -154,16 +154,31 @@ pub fn patterned_swatch(ui: &mut Ui, colour: egui::Color32, pattern: bool, patte
 }
 
 pub fn setting(ui: &mut Ui, field: &DetailSetting, focus: bool) -> Option<DetailEvent> {
+    setting_with_field_input(ui, field, focus, &mut |_, _, _, _| false)
+}
+
+fn setting_with_field_input(
+    ui: &mut Ui,
+    field: &DetailSetting,
+    focus: bool,
+    field_input: &mut dyn FnMut(&mut Ui, &str, &egui::Response, &mut DetailValue) -> bool,
+) -> Option<DetailEvent> {
     if field.stacked {
         let t = Tokens::get();
         ui.add(egui::Label::new(RichText::new(&field.label).size(t.font_label).color(t.form_ink)).wrap());
         // No label column: the control takes the whole width under its label.
-        return super::settings_form(ui, 0.0, |ui| setting_row(ui, field, "", focus));
+        return super::settings_form(ui, 0.0, |ui| setting_row(ui, field, "", focus, field_input));
     }
-    setting_row(ui, field, &field.label, focus)
+    setting_row(ui, field, &field.label, focus, field_input)
 }
 
-fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> Option<DetailEvent> {
+fn setting_row(
+    ui: &mut Ui,
+    field: &DetailSetting,
+    label: &str,
+    focus: bool,
+    field_input: &mut dyn FnMut(&mut Ui, &str, &egui::Response, &mut DetailValue) -> bool,
+) -> Option<DetailEvent> {
     let mut value = field.value.clone();
     let mut changed = false;
     super::row(ui, label, |ui| {
@@ -241,6 +256,9 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
                     }
                     data.insert_temp(key, fields);
                 });
+                if visible {
+                    changed |= field_input(ui, &field.id, &response, &mut value);
+                }
                 changed |= response.changed();
             }
         });
@@ -257,6 +275,19 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
 /// Fixed caption and actions surround one bounded scrolling body. The six-row findings
 /// preview expands inside that body; it never creates another popup or steals CAD input.
 pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, focus: Option<&str>) -> Vec<DetailEvent> {
+    details_with_field_input(ui, id, description, max_height, focus, &mut |_, _, _, _| false)
+}
+
+/// Let a host opt specific fields into additional input handling before the scrolling body
+/// consumes that input. Return true when the field's value changed; normal detail events apply it.
+pub fn details_with_field_input(
+    ui: &mut Ui,
+    id: &str,
+    description: &Details,
+    max_height: f32,
+    focus: Option<&str>,
+    field_input: &mut dyn FnMut(&mut Ui, &str, &egui::Response, &mut DetailValue) -> bool,
+) -> Vec<DetailEvent> {
     let t = Tokens::get();
     let mut events = Vec::new();
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(FIELD_FOCUS), Vec::<(egui::Id, egui::Rect)>::new()));
@@ -285,7 +316,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     super::settings_form(ui, t.form_label_width, |ui| {
                         for field in &description.settings {
                             ui.push_id(&field.id, |ui| {
-                                if let Some(event) = setting(ui, field, focus == Some(field.id.as_str())) {
+                                if let Some(event) = setting_with_field_input(ui, field, focus == Some(field.id.as_str()), field_input) {
                                     events.push(event);
                                 }
                             });

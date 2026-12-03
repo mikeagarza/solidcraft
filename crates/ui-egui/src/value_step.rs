@@ -27,6 +27,39 @@ pub(crate) fn enabled(ctx: &egui::Context) -> bool {
 /// Most wheel notches one frame may add, so a runaway or hostile delta can't fling the value.
 const MAX_NOTCHES: f32 = 100.0;
 
+/// Opt a native length editor into the existing wheel policy. Its arrow keys remain native;
+/// wheel steps use the displayed unit and the exact stored millimetres, never rounded text.
+pub(crate) fn length_wheel(ui: &egui::Ui, response: &egui::Response, value: &mut f64, units: &str) -> bool {
+    let key = response.id.with("value_step_wheel");
+    if !response.hovered() {
+        ui.data_mut(|data| data.remove::<f32>(key));
+        return false;
+    }
+    let focused = response.has_focus()
+        || ui
+            .ctx()
+            .memory(|memory| memory.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|native| native.has_focus() && response.rect.contains(native.rect.center()));
+    if !enabled(ui.ctx()) || !focused || !ui.is_enabled() {
+        return false;
+    }
+    let tenths = wheel_tenths(ui, key);
+    // Sub-notch trackpad input belongs to this field too. Keep gesture Start/End for navigation.
+    crate::navigation::claim_wheel(ui.ctx());
+    let (scale, _) = crate::prefs::unit_scale(units);
+    if tenths == 0 || !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let next = *value + tenths as f64 / (10.0 * scale);
+    if !next.is_finite() || next == *value {
+        return false;
+    }
+    *value = next;
+    ui.ctx().request_repaint();
+    true
+}
+
 /// Step the number in `text` for this frame's Up/Down presses and, with the pointer over the
 /// field, its wheel input, while `resp`'s field has the keyboard. The wheel over such a field
 /// steps it instead of scrolling the panel under it. Returns whether the text changed; the whole

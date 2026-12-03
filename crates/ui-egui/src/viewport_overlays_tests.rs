@@ -5,6 +5,146 @@ fn any_popup_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
 }
 
+/// The active Section card uses the same opt-in wheel policy as its analysis dialog.
+#[test]
+fn section_offset_wheel_moves_only_its_plane_in_the_displayed_unit() {
+    for (unit, step) in [("mm", 1.0), ("in", 25.4)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.step_values = true;
+        h.app.session.doc_mut().units = unit.into();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10.000123,"hatch":false})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":5,"add":true})).unwrap();
+        h.frames(3);
+        let before = h.app.session.section.clone();
+        let camera = h.app.cam;
+        let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.section").unwrap();
+        let owner = crate::viewport_status::identity(&effect);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        let at = crate::scenario::rect_of("details:field:offset").unwrap().center();
+        h.call("ui.click", json!({"x":at.x,"y":at.y,"double":true}));
+        h.frames(3);
+        assert!(crate::ui_kit::details_field_owns_focus(&h.ctx));
+        for wanted in [10.000123 + step, 10.000123 + 2.0 * step] {
+            h.frame_with(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 1.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                },
+            ]);
+            h.frames(3);
+            assert!((h.app.session.section[0].origin.z - wanted).abs() < 1e-9, "{unit}: wheel moves the exact stored offset");
+            assert_eq!(h.app.cam, camera, "the wheel must not also zoom the camera");
+            assert_eq!(h.app.session.section[0].normal, before[0].normal);
+            assert_eq!(h.app.session.section[0].id, before[0].id);
+            assert_eq!(h.app.session.section[1], before[1]);
+            assert!(!h.app.session.section_hatch);
+        }
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        assert!((h.app.session.section[0].origin.z - (10.000123 + 2.0 * step)).abs() < 1e-9, "leaving the native editor keeps its new value");
+    }
+}
+
+#[test]
+fn section_offset_wheel_requires_opt_in_focus_and_hover_and_leaves_other_fields_alone() {
+    for case in ["disabled", "unfocused", "away", "angle", "other_card"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.step_values = case != "disabled";
+        let command = if case == "other_card" { "inspect.curvature_map" } else { "inspect.section" };
+        let params = if case == "other_card" { json!({}) } else { json!({"plane":"XY","at":10}) };
+        h.app.run(command, params).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        let field = if case == "other_card" { "radius" } else { "offset" };
+        let mut at = crate::scenario::rect_of(&format!("details:field:{field}")).unwrap().center();
+        h.call("ui.click", json!({"x":at.x,"y":at.y,"double":true}));
+        h.frames(3);
+        if case == "unfocused" {
+            h.step(&json!({"key":"Escape"})).unwrap();
+            h.frames(3);
+        } else if case == "away" || case == "angle" {
+            at = crate::scenario::rect_of("details:field:angle_x").unwrap().center();
+            if case == "angle" {
+                h.call("ui.click", json!({"x":at.x,"y":at.y,"double":true}));
+                h.frames(3);
+            }
+        }
+        let before = h.app.session.status_items();
+        let camera = h.app.cam;
+        h.frame_with(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        ]);
+        h.frames(3);
+        assert_eq!(h.app.session.status_items(), before, "{case}");
+        assert_eq!(h.app.cam, camera, "{case}: wheel over the card does not zoom");
+    }
+}
+
+#[test]
+fn section_offset_wheel_reuses_modifiers_and_accumulates_points_without_scroll_leakage() {
+    use egui::{Modifiers as M, MouseWheelUnit as U};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.step_values = true;
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.frames(3);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+    h.frames(3);
+    let at = crate::scenario::rect_of("details:field:offset").unwrap().center();
+    h.call("ui.click", json!({"x":at.x,"y":at.y,"double":true}));
+    h.frames(3);
+    let camera = h.app.cam;
+    let speed = h.ctx.options(|options| options.input_options.line_scroll_speed);
+    let mut inputs = vec![(U::Point, speed / 4.0, M::NONE, 10.0); 3];
+    inputs.extend([
+        (U::Point, speed / 4.0, M::NONE, 11.0),
+        (U::Line, 1.0, M { shift: true, ..M::NONE }, 21.0),
+        (U::Line, -1.0, M { alt: true, ..M::NONE }, 20.9),
+        (U::Line, 1.0, M { ctrl: true, ..M::NONE }, 20.9),
+        (U::Line, 1.0, M { command: true, ..M::NONE }, 20.9),
+        (U::Line, 1.0, M { shift: true, alt: true, ..M::NONE }, 20.9),
+        (U::Page, -1.0, M::NONE, 19.9),
+    ]);
+    for (unit, delta, modifiers, wanted) in inputs {
+        let at = crate::scenario::rect_of("details:field:offset").unwrap().center();
+        h.frame_with_modifiers(
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::MouseWheel {
+                    unit,
+                    delta: vec2(0.0, delta),
+                    modifiers,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ],
+            modifiers,
+        );
+        assert_eq!(h.ctx.input(|input| input.smooth_scroll_delta), egui::Vec2::ZERO, "the field consumes fractional input too");
+        h.frames(3);
+        assert!((h.app.session.section[0].origin.z - wanted).abs() < 1e-9, "{unit:?}, {modifiers:?}: wanted {wanted}");
+        assert_eq!(h.app.cam, camera);
+    }
+}
+
 #[test]
 fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     use crate::ui_kit::DetailValue as V;
