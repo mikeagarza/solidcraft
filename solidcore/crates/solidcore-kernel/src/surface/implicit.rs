@@ -4270,7 +4270,20 @@ fn align_recognised_cylinder_generator(c: &mut Cone, form: &BSplineSurface) -> R
                 ..BoundedLineOptions::default()
             },
         );
-        aligned.edit_parameterization(&nurb)?;
+        // The new line has exactly four clamped degree-one knots. The general
+        // edit_parameterization deliberately treats nearly equal large parameters
+        // as unchanged; here even that shift changes the axial point drop.
+        // Install the form interval exactly, without moving the control points.
+        if !nurb.min().is_finite() || !nurb.max().is_finite() || nurb.min() >= nurb.max() {
+            return Err(not_form());
+        }
+        let [k0, k1, k2, k3] = aligned.base_mut().get_or_create_gw_nurb()?.knots_mut() else {
+            return Err(not_form());
+        };
+        *k0 = nurb.min();
+        *k1 = nurb.min();
+        *k2 = nurb.max();
+        *k3 = nurb.max();
         aligned.base_mut().set_out_of_bounds_enabled(outside);
         *line = aligned;
     }
@@ -6068,6 +6081,111 @@ mod tests {
                     let t = line.convert_t_from_step_to_nurbs(h);
                     assert!((line.evaluate_point(t) - expected).length() < 1e-8);
                     assert!((line.base().evaluate_point(t).unwrap() - expected).length() < 1e-8);
+                }
+            }
+        }
+    }
+
+    /// A recognised shallow cylindrical form can have a large axial datum and an
+    /// independently shifted NURB interval. The repaired generator must use the
+    /// form's exact knots, not an interval that is merely equal within scaled zero.
+    #[test]
+    fn recognised_cylinder_repair_uses_exact_large_generator_interval() {
+        use crate::curve::curve::{Curve, CurveKind};
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::geom::vector2d::Point2;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::surface::surface::{p4::NoObject, p5::DropPointOptions};
+
+        let k = Kernel::default();
+        let width = 40.000000001244516;
+        let rows = vec![
+            vec![
+                CPoint::new(40.00000000002268, 20.0, 10.0, 1.0),
+                CPoint::new(40.00000000002268, 0.0, 10.0, 1.0),
+            ],
+            vec![
+                CPoint::new(
+                    19.99999999890042,
+                    19.999999999,
+                    10.000199999490471,
+                    0.99999999995,
+                ),
+                CPoint::new(19.99999999890042, 0.0, 10.000199999490471, 0.99999999995),
+            ],
+            vec![
+                CPoint::new(-2.2183854753166088e-10, 20.0, 9.999999999980973, 1.0),
+                CPoint::new(-2.2183854753166088e-10, 0.0, 9.999999999980973, 1.0),
+            ],
+        ];
+        let x = Vec3::new(0.000009999999999738034, 0.0, 0.99999999995);
+        let y = Vec3::new(-0.99999999995, 0.0, 0.000009999999999738034);
+        let z = x.cross(y);
+        let origin = Point3::new(20.0, 20.0, -1999989.9999546614);
+        let radius = 2000000.0000546614;
+        for h in [1e9_f64, -1e9] {
+            for swap in [false, true] {
+                let support = AnalyticSupport::Cylinder {
+                    placement: Axis2Placement::new(origin - h * z, x, y),
+                    radius,
+                };
+                let start = h + 0.0005;
+                let end = start + 20.0;
+                let u = vec![0.0, 0.0, 0.0, width, width, width];
+                let v = vec![start, start, end, end];
+                let net = if swap {
+                    let transposed = (0..2)
+                        .map(|i| rows.iter().map(|r| r[i]).collect())
+                        .collect();
+                    Net::new(transposed, 1, 2, v, u).unwrap()
+                } else {
+                    Net::new(rows.clone(), 2, 1, u, v).unwrap()
+                };
+                let form = BSplineSurface::from_gw_nurb(&net);
+                let mut surface = support.build(&k, form.copy()).unwrap();
+                surface.set_owner_zone_tol_3d(Some(2e-5));
+                let SurfaceKind::Cone(c) = surface.kind() else {
+                    panic!("expected recognised cylinder");
+                };
+                assert!(c.is_cylinder());
+                let Some(CurveKind::Line(line)) = c.rev().gen_curve().map(Curve::kind) else {
+                    panic!("expected repaired generator");
+                };
+                let got = line.natural_interval();
+                assert_eq!(got.min().to_bits(), start.to_bits(), "{h}, {swap}");
+                assert_eq!(got.max().to_bits(), end.to_bits(), "{h}, {swap}");
+                let mut report = AssertArray::new();
+                assert!(
+                    surface
+                        .assert_valid(&k, Some(&mut report), 2, ObjectKey(1))
+                        .unwrap(),
+                    "{report:?}"
+                );
+                let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                for i in 0..=4 {
+                    for j in 0..=4 {
+                        let u = width * f64::from(i) / 4.0;
+                        let v = start + 20.0 * f64::from(j) / 4.0;
+                        let uv = if swap {
+                            Point2::new(v, u)
+                        } else {
+                            Point2::new(u, v)
+                        };
+                        let point = form.evaluate_point(uv).unwrap();
+                        assert!(surface.evaluate_point(&k, uv).unwrap().distance(point) < 1e-6);
+                        let foot = surface
+                            .drop_point::<NoObject>(
+                                &k,
+                                point,
+                                &domain,
+                                &DropPointOptions::default(),
+                            )
+                            .unwrap();
+                        // The physical points are on the supplied form. Allow arithmetic
+                        // roundoff at 1e9, but not a displaced foot or a tolerance-sized gap.
+                        assert!(foot.success && foot.gap < 1e-6, "{h}, {swap}: {foot:?}");
+                    }
                 }
             }
         }
