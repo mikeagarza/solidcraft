@@ -1489,9 +1489,30 @@ fn copies_nested_three_deep_say_they_stay_behind() {
         pattern_back(&mut s, "Inner", json!({"name": "Middle"}));
         shift(&mut s, &bodies, 50.0);
         let reply = pattern_back(&mut s, "Middle", json!({"spacing1": 5}));
-        let note = left_behind("Middle", "`Plate`");
-        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains(&note)), expected, "{bodies:?}: {reply}");
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains(&left_behind("Middle", "`Plate`")), expected, "{bodies:?}: {reply}");
+        assert_eq!(warning.contains("had not moved"), expected, "{bodies:?}: {reply}");
     }
+}
+
+/// A design saved before the note, with a Mirror of a hole through two plates of which one moved,
+/// opens in a window as it was saved. Once this build has rebuilt it, the Mirror has the note and
+/// the bodies are the same.
+#[test]
+fn a_saved_mirror_says_its_copies_stay_behind_once_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-mirrored-plates-moved-apart-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volumes = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
+    let saved = volumes(&s);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    let design = run(&mut s, "document.inspect", json!({}));
+    let mirror = design["timeline"].as_array().unwrap().last().unwrap();
+    assert_eq!(mirror["warning"].as_str(), Some(left_behind("H", "`Plate`").as_str()), "{mirror}");
+    let rebuilt = volumes(&s);
+    assert!(saved.len() == 2 && rebuilt.len() == 2, "{saved:?} {rebuilt:?}");
+    assert!(saved.iter().zip(&rebuilt).all(|(a, b)| (a - b).abs() < 1e-6 * a), "{saved:?} {rebuilt:?}");
 }
 
 /// A round is no new body: one on both plates, of which one moved, stays behind like a hole. Its

@@ -5690,6 +5690,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             // Saved Mirrors and Patterns of features after an in-place Move predating touched-body
             // scoping for untargeted sources (#39643) rebuild once.
             "feature-copy-touched-bodies-39643".hash(&mut h);
+            // And those predating the note that their copies stay behind moved bodies (#39801).
+            "feature-copy-left-behind-note-39801".hash(&mut h);
         }
         if matches!(
             &f.kind,
